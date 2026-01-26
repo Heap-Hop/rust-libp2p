@@ -20,7 +20,6 @@
 
 use std::{
     collections::VecDeque,
-    convert::Infallible,
     error::Error,
     fmt, io,
     task::{Context, Poll},
@@ -40,6 +39,23 @@ use libp2p_swarm::{
 };
 
 use crate::{protocol, PROTOCOL_NAME};
+
+/// Commands that can be sent to the handler from the behaviour.
+#[derive(Debug)]
+pub enum Command {
+    /// Start rapid ping mode with custom interval and result channel.
+    StartRapidPing {
+        interval: Duration,
+        result_tx: futures::channel::mpsc::UnboundedSender<Result<Duration, Failure>>,
+    },
+}
+
+/// State for rapid ping mode.
+struct RapidPingState {
+    interval: Duration,
+    result_tx: futures::channel::mpsc::UnboundedSender<Result<Duration, Failure>>,
+    timer: Delay,
+}
 
 /// The configuration for outbound pings.
 #[derive(Debug, Clone)]
@@ -126,6 +142,18 @@ impl Error for Failure {
     }
 }
 
+impl Clone for Failure {
+    fn clone(&self) -> Self {
+        match self {
+            Failure::Timeout => Failure::Timeout,
+            Failure::Unsupported => Failure::Unsupported,
+            Failure::Other { error } => Failure::Other {
+                error: format!("{}", error).into(),
+            },
+        }
+    }
+}
+
 /// Protocol handler that handles pinging the remote at a regular period
 /// and answering ping queries.
 pub struct Handler {
@@ -147,6 +175,8 @@ pub struct Handler {
     inbound: Option<PongFuture>,
     /// Tracks the state of our handler.
     state: State,
+    /// Rapid ping mode state.
+    rapid_ping: Option<RapidPingState>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,6 +203,7 @@ impl Handler {
             outbound: None,
             inbound: None,
             state: State::Active,
+            rapid_ping: None,
         }
     }
 
@@ -220,7 +251,7 @@ impl Handler {
 }
 
 impl ConnectionHandler for Handler {
-    type FromBehaviour = Infallible;
+    type FromBehaviour = Command;
     type ToBehaviour = Result<Duration, Failure>;
     type InboundProtocol = ReadyUpgrade<StreamProtocol>;
     type OutboundProtocol = ReadyUpgrade<StreamProtocol>;
@@ -231,7 +262,21 @@ impl ConnectionHandler for Handler {
         SubstreamProtocol::new(ReadyUpgrade::new(PROTOCOL_NAME), ())
     }
 
-    fn on_behaviour_event(&mut self, _: Infallible) {}
+    fn on_behaviour_event(&mut self, event: Command) {
+        match event {
+            Command::StartRapidPing {
+                interval,
+                result_tx,
+            } => {
+                tracing::debug!("Starting rapid ping mode with interval: {:?}", interval);
+                self.rapid_ping = Some(RapidPingState {
+                    interval,
+                    result_tx,
+                    timer: Delay::new(Duration::new(0, 0)),
+                });
+            }
+        }
+    }
 
     #[tracing::instrument(level = "trace", name = "ConnectionHandler::poll", skip(self, cx))]
     fn poll(
@@ -296,40 +341,100 @@ impl ConnectionHandler for Handler {
                     Poll::Ready(Ok((stream, rtt))) => {
                         tracing::debug!(?rtt, "ping succeeded");
                         self.failures = 0;
-                        self.interval.reset(self.config.interval);
+
+                        // Send result to rapid ping channel if active.
+                        if let Some(rapid) = &mut self.rapid_ping {
+                            if rapid.result_tx.unbounded_send(Ok(rtt)).is_err() {
+                                tracing::debug!("Rapid ping channel closed, exiting rapid mode");
+                                self.rapid_ping = None;
+                                self.interval.reset(self.config.interval);
+                            } else {
+                                rapid.timer.reset(rapid.interval);
+                            }
+                        } else {
+                            self.interval.reset(self.config.interval);
+                        }
+
                         self.outbound = Some(OutboundState::Idle(stream));
                         return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Ok(rtt)));
                     }
                     Poll::Ready(Err(e)) => {
-                        self.interval.reset(self.config.interval);
-                        self.pending_errors.push_front(e);
+                        // Send error to rapid ping channel if active.
+                        if let Some(rapid) = &mut self.rapid_ping {
+                            if rapid.result_tx.unbounded_send(Err(e.clone())).is_err() {
+                                tracing::debug!("Rapid ping channel closed, exiting rapid mode");
+                                self.rapid_ping = None;
+                                self.interval.reset(self.config.interval);
+                            } else {
+                                rapid.timer.reset(rapid.interval);
+                                self.pending_errors.push_front(e);
+                            }
+                        } else {
+                            self.interval.reset(self.config.interval);
+                            self.pending_errors.push_front(e);
+                        }
                     }
                 },
-                Some(OutboundState::Idle(stream)) => match self.interval.poll_unpin(cx) {
-                    Poll::Pending => {
-                        self.outbound = Some(OutboundState::Idle(stream));
-                        break;
+                Some(OutboundState::Idle(stream)) => {
+                    // Check rapid ping timer first if in rapid mode.
+                    if let Some(rapid) = &mut self.rapid_ping {
+                        match rapid.timer.poll_unpin(cx) {
+                            Poll::Pending => {
+                                self.outbound = Some(OutboundState::Idle(stream));
+                                break;
+                            }
+                            Poll::Ready(()) => {
+                                self.outbound = Some(OutboundState::Ping(
+                                    send_ping(stream, self.config.timeout).boxed(),
+                                ));
+                            }
+                        }
+                    } else {
+                        match self.interval.poll_unpin(cx) {
+                            Poll::Pending => {
+                                self.outbound = Some(OutboundState::Idle(stream));
+                                break;
+                            }
+                            Poll::Ready(()) => {
+                                self.outbound = Some(OutboundState::Ping(
+                                    send_ping(stream, self.config.timeout).boxed(),
+                                ));
+                            }
+                        }
                     }
-                    Poll::Ready(()) => {
-                        self.outbound = Some(OutboundState::Ping(
-                            send_ping(stream, self.config.timeout).boxed(),
-                        ));
-                    }
-                },
+                }
                 Some(OutboundState::OpenStream) => {
                     self.outbound = Some(OutboundState::OpenStream);
                     break;
                 }
-                None => match self.interval.poll_unpin(cx) {
-                    Poll::Pending => break,
-                    Poll::Ready(()) => {
-                        self.outbound = Some(OutboundState::OpenStream);
-                        let protocol = SubstreamProtocol::new(ReadyUpgrade::new(PROTOCOL_NAME), ());
-                        return Poll::Ready(ConnectionHandlerEvent::OutboundSubstreamRequest {
-                            protocol,
-                        });
+                None => {
+                    // Check rapid ping timer first if in rapid mode.
+                    if let Some(rapid) = &mut self.rapid_ping {
+                        match rapid.timer.poll_unpin(cx) {
+                            Poll::Pending => break,
+                            Poll::Ready(()) => {
+                                self.outbound = Some(OutboundState::OpenStream);
+                                let protocol =
+                                    SubstreamProtocol::new(ReadyUpgrade::new(PROTOCOL_NAME), ());
+                                return Poll::Ready(
+                                    ConnectionHandlerEvent::OutboundSubstreamRequest { protocol },
+                                );
+                            }
+                        }
+                    } else {
+                        match self.interval.poll_unpin(cx) {
+                            Poll::Pending => break,
+                            Poll::Ready(()) => {
+                                self.outbound = Some(OutboundState::OpenStream);
+                                let protocol =
+                                    SubstreamProtocol::new(ReadyUpgrade::new(PROTOCOL_NAME), ());
+                                return Poll::Ready(
+                                    ConnectionHandlerEvent::OutboundSubstreamRequest { protocol },
+                                );
+                            }
+                        }
                     }
-                },
+                }
             }
         }
 
