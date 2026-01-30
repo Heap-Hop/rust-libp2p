@@ -20,7 +20,6 @@
 
 use std::{
     collections::VecDeque,
-    convert::Infallible,
     error::Error,
     fmt, io,
     task::{Context, Poll},
@@ -38,8 +37,20 @@ use libp2p_swarm::{
     ConnectionHandler, ConnectionHandlerEvent, Stream, StreamProtocol, StreamUpgradeError,
     SubstreamProtocol,
 };
+use tokio::sync::oneshot;
 
 use crate::{protocol, PROTOCOL_NAME};
+
+/// Commands that can be sent to the handler from the behaviour.
+#[derive(Debug)]
+pub enum Command {
+    /// Trigger an immediate ping, bypassing the normal interval timer.
+    /// If a ping is already in progress, the callback will be invoked when it completes.
+    /// If idle, a new ping will be started immediately.
+    PingNow {
+        callback: oneshot::Sender<Result<Duration, Failure>>,
+    },
+}
 
 /// The configuration for outbound pings.
 #[derive(Debug, Clone)]
@@ -126,6 +137,18 @@ impl Error for Failure {
     }
 }
 
+impl Clone for Failure {
+    fn clone(&self) -> Self {
+        match self {
+            Failure::Timeout => Failure::Timeout,
+            Failure::Unsupported => Failure::Unsupported,
+            Failure::Other { error } => Failure::Other {
+                error: format!("{}", error).into(),
+            },
+        }
+    }
+}
+
 /// Protocol handler that handles pinging the remote at a regular period
 /// and answering ping queries.
 pub struct Handler {
@@ -147,6 +170,8 @@ pub struct Handler {
     inbound: Option<PongFuture>,
     /// Tracks the state of our handler.
     state: State,
+    /// Pending callback for an immediate ping request.
+    pending_callback: Option<oneshot::Sender<Result<Duration, Failure>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,6 +198,7 @@ impl Handler {
             outbound: None,
             inbound: None,
             state: State::Active,
+            pending_callback: None,
         }
     }
 
@@ -220,7 +246,7 @@ impl Handler {
 }
 
 impl ConnectionHandler for Handler {
-    type FromBehaviour = Infallible;
+    type FromBehaviour = Command;
     type ToBehaviour = Result<Duration, Failure>;
     type InboundProtocol = ReadyUpgrade<StreamProtocol>;
     type OutboundProtocol = ReadyUpgrade<StreamProtocol>;
@@ -231,7 +257,27 @@ impl ConnectionHandler for Handler {
         SubstreamProtocol::new(ReadyUpgrade::new(PROTOCOL_NAME), ())
     }
 
-    fn on_behaviour_event(&mut self, _: Infallible) {}
+    fn on_behaviour_event(&mut self, event: Command) {
+        match event {
+            Command::PingNow { callback } => {
+                tracing::debug!("Received PingNow command");
+
+                match &self.outbound {
+                    Some(OutboundState::Idle(..)) | None => {
+                        // We're idle, start a ping immediately
+                        tracing::debug!("Starting immediate ping");
+                        self.pending_callback = Some(callback);
+                        self.interval.reset(Duration::new(0, 0));
+                    }
+                    Some(OutboundState::Ping(..)) | Some(OutboundState::OpenStream) => {
+                        // Ping is already in progress, queue the callback
+                        tracing::debug!("Ping already in progress, queuing callback");
+                        self.pending_callback = Some(callback);
+                    }
+                }
+            }
+        }
+    }
 
     #[tracing::instrument(level = "trace", name = "ConnectionHandler::poll", skip(self, cx))]
     fn poll(
@@ -297,11 +343,23 @@ impl ConnectionHandler for Handler {
                         tracing::debug!(?rtt, "ping succeeded");
                         self.failures = 0;
                         self.interval.reset(self.config.interval);
+
+                        // Send result to pending callback if present.
+                        if let Some(callback) = self.pending_callback.take() {
+                            let _ = callback.send(Ok(rtt));
+                        }
+
                         self.outbound = Some(OutboundState::Idle(stream));
                         return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Ok(rtt)));
                     }
                     Poll::Ready(Err(e)) => {
                         self.interval.reset(self.config.interval);
+
+                        // Send error to pending callback if present.
+                        if let Some(callback) = self.pending_callback.take() {
+                            let _ = callback.send(Err(e.clone()));
+                        }
+
                         self.pending_errors.push_front(e);
                     }
                 },
