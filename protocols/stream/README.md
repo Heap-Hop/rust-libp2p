@@ -67,3 +67,37 @@ let protocol_future = async move {
 };
 # }
 ```
+
+If you need to target a specific connection (e.g. for observability or routing policy),
+use [`Control::connection_ids`] together with [`Control::open_stream_on_connection`]:
+
+```rust,no_run
+# fn main() {
+# use libp2p_swarm::{Swarm, StreamProtocol};
+# use libp2p_stream as stream;
+# use libp2p_identity::PeerId;
+let mut swarm: Swarm<stream::Behaviour> = todo!();
+let peer_id: PeerId = todo!();
+
+let mut control = swarm.behaviour().new_control();
+
+let protocol_future = async move {
+    let connection_id = control
+        .connection_ids(peer_id)
+        .into_iter()
+        .next()
+        .expect("connected to peer");
+
+    let stream = control
+        .open_stream_on_connection(
+            peer_id,
+            connection_id,
+            StreamProtocol::new("/my-protocol"),
+        )
+        .await
+        .unwrap();
+
+    // Execute your protocol here using `stream`.
+};
+# }
+```
